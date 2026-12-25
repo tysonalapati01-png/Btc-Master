@@ -1,1 +1,1 @@
-{"pending":{"KXBTC15M-26DEC251245-45":{"ticker":"KXBTC15M-26DEC251245-45","observed_at":1798220216.539519,"close":1798220700.0,"yes_bid":0.25,"yes_ask":0.26,"strike":49427.77,"spot":49376.1}},"finished":[]}
+{"pending":{},"finished":[{"ticker":"KXBTC15M-26DEC251245-45","observed_at":1798220216.539519,"close":1798220700.0,"yes_bid":0.25,"yes_ask":0.26,"strike":49427.77,"spot":49376.1,"result":"no"}]}

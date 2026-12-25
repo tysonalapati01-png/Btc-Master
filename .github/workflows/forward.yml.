@@ -1,0 +1,288 @@
+name: Spidey V3 Forward Paper Test
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '2 * * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: spidey-forward-test
+  cancel-in-progress: false
+
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Record public market observations
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, math, os, time
+          import urllib.request, urllib.parse, urllib.error
+          from datetime import datetime
+          from statistics import mean
+
+          K = "https://external-api.kalshi.com/trade-api/v2"
+          G = "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/contents/spidey_observations.json"
+
+          def request(url, data=None, method=None, headers=None):
+              h = {"User-Agent":"SpideyResearch/3.0"}
+              h.update(headers or {})
+              payload = None
+              if data is not None:
+                  h["Content-Type"] = "application/json"
+                  payload = json.dumps(data).encode()
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  headers=h,
+                  method=method
+              )
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  raw = response.read()
+                  return json.loads(raw) if raw else None
+
+          def epoch(s):
+              return datetime.fromisoformat(
+                  s.replace("Z","+00:00")
+              ).timestamp()
+
+          def num(x):
+              try:
+                  v = float(x)
+                  return v if math.isfinite(v) else None
+              except (ValueError, TypeError):
+                  return None
+
+          def market_list(status):
+              q = urllib.parse.urlencode({
+                  "series_ticker":"KXBTC15M",
+                  "status":status,
+                  "limit":100
+              })
+              return request(K+"/markets?"+q).get("markets",[])
+
+          def observe(markets, now, spot=None):
+              candidates = []
+
+              for m in markets:
+                  try:
+                      start = epoch(m["open_time"])
+                      end = epoch(m["close_time"])
+                      left = end-now
+
+                      if not start <= now < end or not 120 <= left <= 900:
+                          continue
+
+                      bid = num(m.get("yes_bid_dollars"))
+                      ask = num(m.get("yes_ask_dollars"))
+
+                      if bid is None or ask is None or not 0 <= bid <= ask <= 1 or ask == 0:
+                          continue
+
+                      candidates.append({
+                          "ticker":m["ticker"],
+                          "observed_at":now,
+                          "close":end,
+                          "yes_bid":bid,
+                          "yes_ask":ask,
+                          "strike":num(m.get("floor_strike")),
+                          "spot":spot
+                      })
+
+                  except (KeyError, TypeError, ValueError):
+                      continue
+
+              return min(
+                  candidates,
+                  key=lambda m:m["close"],
+                  default=None
+              )
+
+          def settle(state, official):
+              settled = {
+                  m.get("ticker"):m.get("result")
+                  for m in official
+                  if m.get("result") in ("yes","no")
+              }
+
+              pending = state["pending"]
+
+              for ticker in list(pending):
+                  if ticker in settled:
+                      sample = pending.pop(ticker)
+
+                      if sample["observed_at"] < sample["close"]:
+                          sample["result"] = settled[ticker]
+                          state["finished"].append(sample)
+
+              state["finished"] = state["finished"][-500:]
+
+              state["pending"] = {
+                  t:s for t,s in pending.items()
+                  if s["close"] > time.time()-7*86400
+              }
+
+          def score(rows):
+              answer = []
+
+              windows = [
+                  (600,900,"10-15 min"),
+                  (300,600,"5-10 min"),
+                  (120,300,"2-5 min")
+              ]
+
+              for low,high,label in windows:
+                  eligible = [
+                      r for r in rows
+                      if low <= r["close"]-r["observed_at"] < high
+                  ]
+
+                  quote = []
+                  brier = []
+                  spot = []
+
+                  for r in eligible:
+                      y = int(r["result"]=="yes")
+                      p = (r["yes_bid"]+r["yes_ask"])/2
+
+                      brier.append((p-y)**2)
+
+                      if p != .5:
+                          quote.append(int((p>.5)==bool(y)))
+
+                      if r["spot"] is not None and r["strike"] is not None and r["spot"] != r["strike"]:
+                          spot.append(
+                              int((r["spot"]>r["strike"])==bool(y))
+                          )
+
+                  def fmt(a):
+                      return f"{mean(a):.1%} (n={len(a)})" if a else "Waiting"
+
+                  answer.append(
+                      f"{label}\n"
+                      f"Quote accuracy: {fmt(quote)}\n"
+                      f"Spot accuracy: {fmt(spot)}\n"
+                      f"Brier: "
+                      +(f"{mean(brier):.3f}" if brier else "Waiting")
+                      +"\n"
+                  )
+
+              return answer
+
+          def main():
+              auth = {
+                  "Authorization":"Bearer "+os.environ["REPO_TOKEN"],
+                  "Accept":"application/vnd.github+json"
+              }
+
+              sha = None
+
+              try:
+                  old = request(G,headers=auth)
+                  state = json.loads(
+                      base64.b64decode(old["content"])
+                  )
+                  sha = old["sha"]
+
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise SystemExit(f"GitHub read HTTP {e.code}")
+
+                  state = {
+                      "pending":{},
+                      "finished":[]
+                  }
+
+              settle(state,market_list("settled"))
+
+              spot = None
+
+              try:
+                  q = request(
+                      "https://api.exchange.coinbase.com/products/BTC-USD/ticker"
+                  )
+
+                  if 0 <= time.time()-epoch(q["time"]) <= 30:
+                      spot = num(q["price"])
+
+              except Exception:
+                  pass
+
+              markets = market_list("open")
+              now = time.time()
+
+              if spot is not None and not 0 <= now-epoch(q["time"]) <= 30:
+                  spot = None
+
+              sample = observe(markets,now,spot)
+
+              if sample and sample["ticker"] not in {
+                  r["ticker"] for r in state["finished"]
+              }:
+                  state["pending"].setdefault(
+                      sample["ticker"],sample
+                  )
+
+              body = {
+                  "message":"Record public BTC research observations",
+                  "content":base64.b64encode(
+                      json.dumps(state,separators=(",",":")).encode()
+                  ).decode()
+              }
+
+              if sha:
+                  body["sha"] = sha
+
+              try:
+                  request(G,body,"PUT",auth)
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f"GitHub write HTTP {e.code}")
+
+              rows = state["finished"]
+
+              msg = "\n".join([
+                  "**SPIDEY V3 | PAPER TEST**",
+                  f"Completed samples: {len(rows)}",
+                  f"Pending: {len(state['pending'])}",
+                  "",
+                  *score(rows),
+                  "Historical settled samples only.",
+                  "No live betting calls."
+              ])
+
+              webhook = os.environ["DISCORD_WEBHOOK_URL"].strip()
+              dest = urllib.parse.urlsplit(webhook)
+
+              if dest.scheme != "https" or dest.hostname not in ("discord.com","discordapp.com") or not dest.path.startswith("/api/webhooks/"):
+                  raise SystemExit("Invalid Discord webhook")
+
+              req = urllib.request.Request(
+                  webhook,
+                  data=json.dumps({
+                      "content":msg,
+                      "allowed_mentions":{"parse":[]}
+                  }).encode(),
+                  headers={
+                      "Content-Type":"application/json",
+                      "User-Agent":"BTCMaster/1.0"
+                  },
+                  method="POST"
+              )
+
+              try:
+                  with urllib.request.urlopen(req,timeout=20):
+                      print("Research status delivered")
+
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f"Discord HTTP {e.code}")
+
+          if __name__ == "__main__":
+              main()
+          PY

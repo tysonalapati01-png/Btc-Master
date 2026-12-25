@@ -1,0 +1,184 @@
+name: BTC Paper Research
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 17 * * *'
+
+permissions: {}
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Evaluate settled rounds
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time
+          import urllib.request, urllib.parse, urllib.error
+          from datetime import datetime
+          from statistics import mean
+
+          BASE = "https://external-api.kalshi.com/trade-api/v2"
+
+          def api(path, params):
+              url = BASE + path + "?" + urllib.parse.urlencode(params)
+              req = urllib.request.Request(url, headers={"User-Agent":"BTCResearch/1.0"})
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  return json.load(r)
+
+          def timestamp(s):
+              return int(datetime.fromisoformat(s.replace("Z","+00:00")).timestamp())
+
+          def midpoint(c):
+              try:
+                  lo = float(c["yes_bid"]["close_dollars"])
+                  hi = float(c["yes_ask"]["close_dollars"])
+                  return (lo + hi)/2 if 0 <= lo <= hi <= 1 and hi > 0 else None
+              except (KeyError, TypeError, ValueError):
+                  return None
+
+          def evaluate(markets, candles):
+              result = []
+              for mins in (10, 5, 1):
+                  pairs = []
+                  momentum = []
+                  for ticker, end, y in markets:
+                      cutoff = end - mins*60
+                      source = candles.get(ticker, {})
+                      p = source.get(cutoff)
+                      prev = source.get(cutoff-120)
+                      if p is not None:
+                          pairs.append((p,y))
+                          if prev is not None and p != prev:
+                              momentum.append(int((p > prev) == bool(y)))
+
+                  if not pairs:
+                      result.append(f"{mins} min: no eligible data")
+                      continue
+
+                  hits = [
+                      int((p > .5) == bool(y))
+                      for p,y in pairs if p != .5
+                  ]
+
+                  accuracy = f"{mean(hits):.1%}" if hits else "N/A"
+                  trend = f"{mean(momentum):.1%}" if momentum else "N/A"
+                  brier = mean((p-y)**2 for p,y in pairs)
+
+                  result.append(
+                      f"{mins} MIN LEFT\n"
+                      f"Historical accuracy: {accuracy}\n"
+                      f"Sample size: {len(hits)}\n"
+                      f"Quote momentum accuracy: {trend}\n"
+                      f"Momentum sample: {len(momentum)}\n"
+                      f"Brier score: {brier:.3f}\n"
+                  )
+              return result
+
+          def main():
+              data = api("/markets", {
+                  "series_ticker":"KXBTC15M",
+                  "status":"settled",
+                  "limit":250
+              })
+
+              unique = {}
+
+              for m in data.get("markets", []):
+                  try:
+                      t = m["ticker"]
+                      end = timestamp(m["close_time"])
+                      opened = timestamp(m["open_time"])
+
+                      if m.get("result") in ("yes","no") and end <= time.time() and opened <= end-600:
+                          unique[t] = (
+                              t,end,int(m["result"]=="yes")
+                          )
+                  except (KeyError, ValueError, TypeError):
+                      continue
+
+              markets = sorted(
+                  unique.values(),
+                  key=lambda m:m[1]
+              )[-200:]
+
+              candles = {}
+              i = 0
+              misses = 0
+
+              while i < len(markets):
+                  group = [markets[i]]
+                  i += 1
+
+                  while i < len(markets) and len(group) < 12:
+                      if (markets[i][1]-group[0][1]+900)/60*(len(group)+1) > 9000:
+                          break
+                      group.append(markets[i])
+                      i += 1
+
+                  try:
+                      page = api("/markets/candlesticks", {
+                          "market_tickers":",".join(m[0] for m in group),
+                          "start_ts":group[0][1]-900,
+                          "end_ts":group[-1][1]-60,
+                          "period_interval":1
+                      })
+
+                      for m in page.get("markets", []):
+                          candles[m["market_ticker"]] = {
+                              c["end_period_ts"]:midpoint(c)
+                              for c in m.get("candlesticks", [])
+                          }
+                  except Exception:
+                      misses += len(group)
+
+                  time.sleep(.3)
+
+              lines = [
+                  "**SPIDEY BOT V2 | PAPER RESEARCH**",
+                  f"Settled rounds: {len(markets)}/200",
+                  f"Failed candle requests: {misses}",
+                  "",
+                  *evaluate(markets, candles),
+                  "",
+                  "Historical baselines, not live predictions.",
+                  "Accuracy does not guarantee profit."
+              ]
+
+              webhook = os.environ.get(
+                  "DISCORD_WEBHOOK_URL",""
+              ).strip()
+
+              dest = urllib.parse.urlsplit(webhook)
+
+              if dest.scheme != "https" or dest.hostname not in ("discord.com","discordapp.com") or not dest.path.startswith("/api/webhooks/"):
+                  raise SystemExit("Invalid Discord webhook secret")
+
+              payload = json.dumps({
+                  "content":"\n".join(lines),
+                  "allowed_mentions":{"parse":[]}
+              }).encode()
+
+              req = urllib.request.Request(
+                  webhook,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Content-Type":"application/json",
+                      "User-Agent":"BTCMaster/1.0"
+                  }
+              )
+
+              try:
+                  with urllib.request.urlopen(req, timeout=20):
+                      print("Research recap delivered")
+              except urllib.error.HTTPError as e:
+                  raise SystemExit(f"Discord HTTP error: {e.code}")
+
+          if __name__ == "__main__":
+              main()
+          PY

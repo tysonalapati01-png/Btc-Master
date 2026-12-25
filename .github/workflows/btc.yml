@@ -10,7 +10,6 @@ permissions: {}
 jobs:
   recap:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
     steps:
       - name: BTC Market Recap
         env:
@@ -20,18 +19,22 @@ jobs:
           import json
           import os
           import urllib.request
-          from datetime import datetime, timezone
+          import urllib.error
+          import urllib.parse
+
+          webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+
+          parsed = urllib.parse.urlsplit(webhook)
+
+          if parsed.hostname not in ("discord.com", "discordapp.com") or not parsed.path.startswith("/api/webhooks/"):
+              raise SystemExit("Invalid Discord webhook URL")
 
           url = "https://external-api.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=100"
 
           with urllib.request.urlopen(url, timeout=20) as response:
               markets = json.load(response)["markets"]
 
-          rounds = [
-              m for m in markets
-              if m.get("result") in ("yes", "no")
-              and m.get("close_time")
-          ]
+          rounds = [m for m in markets if m.get("result") in ("yes", "no") and m.get("close_time")]
           rounds.sort(key=lambda m: m["close_time"], reverse=True)
           rounds = rounds[:12]
 
@@ -41,21 +44,25 @@ jobs:
           message = f"BTC MASTER | Settled rounds\nYES: {yes}\nNO: {no}\n\n"
 
           for m in rounds:
-              message += m["close_time"] + " — " + m["result"].upper() + "\n"
+              message += m["close_time"] + " - " + m["result"].upper() + "\n"
 
-          message += "\nOfficial historical results, not predictions."
-
-          payload = json.dumps({"content": message}).encode()
+          message += "\nHistorical results, not predictions."
 
           request = urllib.request.Request(
-              os.environ["DISCORD_WEBHOOK_URL"],
-              data=payload,
-              headers={"Content-Type": "application/json"},
+              webhook,
+              data=json.dumps({"content": message}).encode(),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "BTCMaster/1.0"
+              },
               method="POST"
           )
 
           try:
-              urllib.request.urlopen(request, timeout=20)
-          except Exception:
-              raise SystemExit("Discord delivery failed")
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  print("Discord delivery successful!")
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"Discord HTTP error: {error.code}")
+          except Exception as error:
+              raise SystemExit(f"Discord connection error: {type(error).__name__}")
           PY

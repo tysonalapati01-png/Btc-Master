@@ -1,0 +1,61 @@
+name: BTC Master
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+
+permissions: {}
+
+jobs:
+  recap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: BTC Market Recap
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from datetime import datetime, timezone
+
+          url = "https://external-api.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=settled&limit=100"
+
+          with urllib.request.urlopen(url, timeout=20) as response:
+              markets = json.load(response)["markets"]
+
+          rounds = [
+              m for m in markets
+              if m.get("result") in ("yes", "no")
+              and m.get("close_time")
+          ]
+          rounds.sort(key=lambda m: m["close_time"], reverse=True)
+          rounds = rounds[:12]
+
+          yes = sum(m["result"] == "yes" for m in rounds)
+          no = len(rounds) - yes
+
+          message = f"BTC MASTER | Settled rounds\nYES: {yes}\nNO: {no}\n\n"
+
+          for m in rounds:
+              message += m["close_time"] + " — " + m["result"].upper() + "\n"
+
+          message += "\nOfficial historical results, not predictions."
+
+          payload = json.dumps({"content": message}).encode()
+
+          request = urllib.request.Request(
+              os.environ["DISCORD_WEBHOOK_URL"],
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST"
+          )
+
+          try:
+              urllib.request.urlopen(request, timeout=20)
+          except Exception:
+              raise SystemExit("Discord delivery failed")
+          PY
